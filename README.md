@@ -16,35 +16,84 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
       - uses: trustless-build/build-action@v1
-        # Default command is `nix flake check`. Override as needed:
-        # with:
-        #   command: nix build .#my-package
+        with:
+          org-slug: your-org
+          # Default command is `nix flake check`. Override as needed:
+          # command: nix build .#my-package
 ```
 
 The repo running this action must be mapped to a cache in your Trustless org
-(via direct assignment or a cache access rule). The cache must have a
-signing key (i.e. have been built against at least once) — the action will
-fail with a clear message otherwise.
+(via direct assignment or a cache access rule).
+
+### Self-hosted Trustless
+
+The defaults are those of trustless.build. For a deployment of your own, name it:
+
+```yaml
+        with:
+          org-slug: your-org
+          api-endpoint: https://<dashboard host>/api
+          audience: <dashboard host>
+```
+
+If the dashboard's certificate comes from a private CA, put that CA's
+certificate in a PEM file on the runner and name it in `ca-file`.
 
 ## Inputs
 
 | Name | Default | Description |
 |------|---------|-------------|
-| `command` | `nix flake check` | Command to run after cache setup. |
+| `org-slug` | required | Trustless organisation that owns the cache. |
+| `nix` | `brix` | Which `nix` to use: `brix`, shipped with the action, or `system`, the one an earlier step installed — see "Which Nix" below. |
+| `command` | `nix flake check` | Shell command to run after cache setup, with builds directed at Trustless. It may be several commands or lines. |
 | `working-directory` | `.` | Working directory for `command`. |
+| `versioned-packages` | | Space-separated packages to publish as version pointers after a successful build. |
+| `versioned-nixos-configurations` | | Space-separated `nixosConfigurations` to publish as version pointers. |
+| `versioned-flake` | `.` | Flake the versioned outputs are evaluated from. |
 | `api-endpoint` | `https://www.trustless.build/api` | Trustless API for the OIDC exchange. |
-| `ssh-host` | `trustless.build` | Host used for `credential_process` and `known_hosts`. |
-| `audience` | `trustless` | OIDC audience claim. |
+| `audience` | `trustless.build` | OIDC audience claim. The server rejects any other than its own, and one that is not `trustless.build` is not requested while `api-endpoint` is the default. |
+| `ca-file` | | PEM file with CA certificates to trust for `api-endpoint`, besides the public ones. |
+| `validity-secs` | | How long the job's SSH key stays valid: 4 hours unless set, 24 at most. Set it for longer jobs. |
+| `ssh-host` | | Ignored: the server names the build host. |
 | `aws-config-path` | `/root/.aws/config` | Where the `[profile trustless-…]` block is written. Read by the nix daemon (root) to mint substituter creds. |
 | `nix-conf-path` | `/etc/nix/nix.conf` | Where substituter + trusted-public-keys lines are appended (system-wide). |
 | `github-token` | `${{ github.token }}` | Token used to download the release asset. Only override when this action's repo is private and consumed from a different repo — see "Private action repo" below. |
-| `fetch-cache` | `true` | Persist Nix's flake download caches across jobs via `actions/cache` — see "Flake fetch caching" below. |
+| `github-api-url` | `https://api.github.com` | API of the GitHub that hosts the action's repo — see "GitHub Enterprise Server" below. |
+| `fetch-cache` | `true` | Persist Nix's flake download caches across jobs via `actions/cache`. Only with `nix: system` — see "Flake fetch caching" below. |
+| `cache-flake-inputs` | `false` | Copy the flake's locked inputs to the Trustless cache after a successful build — see "Flake inputs in the Trustless cache" below. |
+
+## Which Nix
+
+By default the action installs [brix](https://github.com/j-baker/brix), a
+Nix-compatible evaluator, as `nix` for the rest of the job. It evaluates in
+memory on the runner and builds on Trustless, so the job needs no Nix
+installer, store or daemon.
+
+Commands brix doesn't implement itself (`nix log`, `nix store …`,
+`nix profile …`, …) are handed to the Nix installed by an earlier step. With
+none installed they fail, saying so. `nix run`, `nix develop` and `nix shell`
+execute things out of a local store, so they need an installed Nix too, and
+have to be called without `trustless run`, which points nix at the remote
+store.
+
+To use your own Nix instead, install it first and set `nix: system`:
+
+```yaml
+- uses: DeterminateSystems/nix-installer-action@main
+- uses: trustless-build/build-action@v1
+  with:
+    org-slug: your-org
+    nix: system
+```
 
 ## Flake fetch caching
 
-By default the action restores and saves Nix's flake *download* caches
+This section applies to `nix: system` only. brix keeps the trees it fetches
+unpacked and trusts them once written, so its caches are not shared between
+jobs: each job downloads its flake inputs afresh.
+
+With `nix: system` the action restores and saves Nix's flake *download* caches
 (`~/.cache/nix/tarball-cache*`, `gitv*`, `fetcher-cache*` — all globs, since
 Nix version-suffixes these names: `tarball-cache-v2`, `gitv3`, …) with
 `actions/cache`, keyed on `flake.lock`, so jobs stop re-fetching unchanged
@@ -61,6 +110,34 @@ so it never crosses job boundaries. Unlocked references (registry lookups,
 `fetchTarball` without a hash) carry no such check; caches are scoped
 per-repo by GitHub, so that surface is limited to actors who can already
 run the repo's workflows. Set `fetch-cache: false` to opt out.
+
+## Flake inputs in the Trustless cache
+
+A build uploads only the sources its derivations refer to, so most flake inputs
+never reach your cache. With `cache-flake-inputs: true` the action runs
+`nix flake prefetch-inputs` against the cache after a successful build. It
+copies everything in the `flake.lock` of the flake in `working-directory`, but
+not that flake's own source:
+
+```yaml
+- uses: trustless-build/build-action@v1
+  with:
+    org-slug: your-org
+    cache-flake-inputs: true
+```
+
+Nix looks for a locked input in its substituters before it fetches it, so later
+jobs, and everyone else who has the cache as a substituter, get it from there.
+That helps most with private inputs, slow or rate-limited hosts, and upstreams
+that disappear. An input that isn't locked, as in `nix run github:foo/bar` or
+during `nix flake update`, is still fetched from its source.
+
+- **Everyone who can read the cache can read these sources**, private inputs
+  included, without access to the repositories they come from.
+- Inputs the build didn't use are copied too. What the cache already has is
+  neither fetched nor uploaded again.
+- If the copy fails, the job fails.
+- With `nix: system` it needs Nix 2.31 or later.
 
 ## Private action repo
 
@@ -79,29 +156,59 @@ repo, and pass it in:
     github-token: ${{ secrets.TRUSTLESS_BUILD_PAT }}
 ```
 
-You don't need this if the action's repo is public, or if it lives in the
-same repo as the caller (in which case `uses: ./path/to/action` skips the
-download entirely).
+You don't need this if the action's repo is public. The action has to be called
+as `owner/repo@ref`: called by a local path (`uses: ./path/to/action`) it cannot
+tell which release is its own, and stops.
+
+## GitHub Enterprise Server
+
+If your server gets the action from github.com through GitHub Connect, it works
+as is: the release is downloaded from github.com, without a token, because the
+job's own means nothing there. github.com limits such requests per address. If
+your runners run into that, pass a github.com token as `github-token`.
+
+If you copied the action's repo to your server, copy the release too, with its
+files, and point the action at your server:
+
+```yaml
+- uses: owner/build-action@v1
+  with:
+    org-slug: your-org
+    github-api-url: ${{ github.api_url }}
+```
+
+## Pinning
+
+Every published copy of the action records which release it belongs to and the
+SHA-256 of that release's files, and checks what it downloads against them. So
+pinning the action to a commit pins the binaries as well:
+
+```yaml
+- uses: trustless-build/build-action@<commit> # v1.2.3
+```
 
 ## Prerequisites
 
-- **Nix must be installed** by a prior step. This action doesn't install it —
-  use `DeterminateSystems/nix-installer-action` or `cachix/install-nix-action`.
+- **A Linux runner**, x86_64 or aarch64.
+- **Nix**, only with `nix: system` or for the commands listed under "Which
+  Nix": install it in an earlier step, with
+  `DeterminateSystems/nix-installer-action` or `cachix/install-nix-action`.
 - **`id-token: write`** permission on the job, so GitHub will issue the OIDC
   token used for the exchange.
 
 ## How it works
 
-1. Downloads the `trustless` CLI pinned to the same ref the
-   action is used with. Releases exist for exact versions (`@v1.2.3`) and
-   for the major and minor aliases (`@v1` tracks the latest release,
-   `@v1.2` the latest patch of that minor line).
+1. Downloads the `trustless` CLI, and brix unless `nix: system`, from the
+   release this copy of the action belongs to. `@v1` tracks the latest release
+   and `@v1.2` the latest patch of that minor line.
 2. Runs `trustless setup`, which:
    - Exchanges the GitHub OIDC token for an ephemeral SSH key tied to this
-     job (1h lifetime by default) and writes it to `/root/.ssh/id_ed25519`.
+     job (4 hours unless `validity-secs` says otherwise) and writes it to
+     `/root/.ssh/trustless_ed25519`.
    - Adds the server-pinned build-host key to `/root/.ssh/known_hosts`.
-   - Writes a keepalive `Host` block (`ServerAliveInterval 15`,
-     `ServerAliveCountMax 3`) to `/root/.ssh/config`, so every SSH
+   - Writes a `Host` block for the build host to `/root/.ssh/config`. It
+     names that key, and has keepalives (`ServerAliveInterval 15`,
+     `ServerAliveCountMax 3`), so every SSH
      connection to the build host detects a dead server and fails within
      ~45s instead of hanging the job until the workflow timeout.
    - Writes an AWS `[profile trustless-<cache>]` block with a
@@ -111,22 +218,30 @@ download entirely).
    - Exercises the `credential_process` once, so a broken credential chain
      fails setup with the real ssh error instead of surfacing later as an
      S3 403.
-3. Copies the SSH key, host-key line, and keepalive block to the runner
-   user's `~/.ssh` (the build and version-push steps run unprivileged).
-4. Reloads `nix-daemon` so the new config is picked up.
-5. Runs your `command` via `trustless run`, which injects
-   `store = ssh-ng://<build-host>` through NIX_CONFIG and, when the command
-   is a direct `nix <subcommand>` invocation, `--eval-store auto` into the
+3. Copies the SSH key, host-key line, and `Host` block to the runner
+   user's `~/.ssh` (the build and version-push steps run unprivileged), and
+   the AWS profile to its `~/.aws/config`, for `brix`, which reads the cache
+   as that user rather than through the nix daemon.
+4. Restarts `nix-daemon`, if the runner has one, so the new config is picked
+   up.
+5. Runs your `command` in bash via `trustless run`, which injects
+   `store = ssh-ng://<build-host>` through NIX_CONFIG and, for each
+   `nix <subcommand>` in it, `--eval-store auto` into the
    argv (`eval-store` is not a Nix setting, so it cannot ride in NIX_CONFIG):
-   evaluation happens on the runner, builds are realised remotely. A script
-   command still works — its nix calls evaluate against the remote store.
-   `nix flake check` needs no special handling: the nix in the CI image
-   builds checks the remote store hasn't seen instead of silently skipping
-   them (drv-skip.patch, upstream PR 16125).
+   evaluation happens on the runner, builds are realised remotely. (When
+   `nix` is brix the flag is left out: brix always evaluates on the runner,
+   and without it reads import-from-derivation outputs from the cache.) A script
+   that `command` calls still works — its nix calls evaluate against the remote
+   store.
+   `nix flake check` is passed through as is: brix, and a nix with upstream
+   PR 16125, build checks the remote store hasn't seen; a nix without that
+   fix silently skips them.
 
 All config writes are idempotent (BEGIN/END markers) — re-running the action
 replaces its blocks in place without duplicating or clobbering unrelated
-config.
+config. The files belong to the runner's user, though, so on a persistent
+runner two jobs of different repos must not run as the same user at once: the
+second would replace the first one's key.
 
 ## Troubleshooting
 
@@ -134,9 +249,13 @@ config.
   yet. Configure a cache access rule in your Trustless org. Access rules are
   scoped per SCM connection, so the rule must be created under the connection
   matching your CI provider (e.g. your GitHub connection for GitHub Actions).
-- **"the assigned cache has no signing key yet"** — the cache exists but has
-  never been built against. Kick off a first build (manually via `ssh
-  trustless.build` or via a Workflow run that skips the substituter).
+- **"the assigned cache has no signing key yet"** — the server creates one
+  during setup if the cache's CloudFormation stack allows it, so the stack
+  predates that. Update it to the latest template.
+- **"Audience mismatch"** — `audience` is not that of the deployment at
+  `api-endpoint`.
+- **SSH authentication fails late in a long job** — the job's key has expired.
+  Set `validity-secs`.
 - **`nix build` doesn't use the substituter** — check `nix show-config` for
   `extra-substituters` + `trusted-public-keys` lines. If they're missing,
   the `trusted-users` setting might be too restrictive; Nix silently drops
