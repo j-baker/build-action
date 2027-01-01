@@ -60,7 +60,7 @@ certificate in a PEM file on the runner and name it in `ca-file`.
 | `nix-conf-path` | `/etc/nix/nix.conf` | Where substituter + trusted-public-keys lines are appended (system-wide). |
 | `github-token` | `${{ github.token }}` | Token used to download the release asset. Only override when this action's repo is private and consumed from a different repo — see "Private action repo" below. |
 | `github-api-url` | `https://api.github.com` | API of the GitHub that hosts the action's repo — see "GitHub Enterprise Server" below. |
-| `fetch-cache` | `true` | Persist Nix's flake download caches across jobs via `actions/cache`. Only with `nix: system` — see "Flake fetch caching" below. |
+| `fetch-cache` | `false` | Persist Nix's flake download caches across jobs via `actions/cache`. Only with `nix: system`, and only if you trust every job that can write them — see "Flake fetch caching" below. |
 | `cache-flake-inputs` | `false` | Copy the flake's locked inputs to the Trustless cache after a successful build — see "Flake inputs in the Trustless cache" below. |
 
 ## Which Nix
@@ -93,7 +93,7 @@ This section applies to `nix: system` only. brix keeps the trees it fetches
 unpacked and trusts them once written, so its caches are not shared between
 jobs: each job downloads its flake inputs afresh.
 
-With `nix: system` the action restores and saves Nix's flake *download* caches
+With `nix: system` and `fetch-cache: true` the action restores and saves Nix's flake *download* caches
 (`~/.cache/nix/tarball-cache*`, `gitv*`, `fetcher-cache*` — all globs, since
 Nix version-suffixes these names: `tarball-cache-v2`, `gitv3`, …) with
 `actions/cache`, keyed on `flake.lock`, so jobs stop re-fetching unchanged
@@ -102,14 +102,16 @@ unused for 7 days are evicted, and the per-repo quota (10 GB) is reclaimed
 LRU. The save only happens when the exact key missed, i.e. when
 `flake.lock` changed.
 
-Integrity: everything restored from these caches is re-verified against the
-`flake.lock` narHash as Nix copies it into the store, so a tampered cache
-entry fails the build rather than poisoning it. The evaluation cache
-(`eval-cache-v*`) is deliberately excluded — it is trusted blindly by Nix,
-so it never crosses job boundaries. Unlocked references (registry lookups,
-`fetchTarball` without a hash) carry no such check; caches are scoped
-per-repo by GitHub, so that surface is limited to actors who can already
-run the repo's workflows. Set `fetch-cache: false` to opt out.
+It is off by default, because **nothing checks what is restored**. Nix believes
+these caches, also about whether a tree has the hash in `flake.lock`. So any job
+that can write the Actions cache of your default branch can run code in this job
+and decide what it builds, signs and publishes, even if that job has no
+`id-token: write` of its own: a compromised dependency of a lint job is enough.
+GitHub gives pull requests from forks a cache of their own.
+
+Turn it on only if you trust all those jobs alike. `cache-flake-inputs`, below,
+saves the same downloads without this: writing to the Trustless cache needs
+access to it.
 
 ## Flake inputs in the Trustless cache
 

@@ -110,11 +110,13 @@ inputs:
       Persist Nix's flake download caches (`~/.cache/nix` tarball-cache*,
       gitv* and fetcher-cache*) across jobs via actions/cache, keyed on
       flake.lock, so unchanged inputs aren't re-fetched from source every
-      run. Set 'false' to disable. Only applies with `nix: system`: brix
-      trusts its own caches once written, so they are never shared between
-      jobs.
+      run. Nix trusts what it finds there, so with 'true' every job that can
+      write the Actions cache of the default branch can run code in this job
+      and decide what it builds. `cache-flake-inputs` saves the same
+      downloads without that. Only applies with `nix: system`: brix trusts
+      its own caches too, and they are never shared between jobs.
     required: false
-    default: "true"
+    default: "false"
   cache-flake-inputs:
     description: >-
       After a successful build, copy the locked inputs of the flake in
@@ -172,14 +174,13 @@ runs:
     # nix releases (tarball-cache became tarball-cache-v2 in Determinate
     # Nix 3.x, gitv3, fetcher-cache-v4.sqlite), so every path here MUST be
     # a glob — a literal name silently caches nothing when the suffix
-    # bumps, which for github: inputs is the entire tarball store. Everything
-    # restored from them is re-verified against the flake.lock narHash as
-    # Nix copies it into the store, so a tampered entry fails the build
-    # loudly instead of poisoning it. eval-cache-v* is deliberately NOT
-    # cached — it maps locked-flake fingerprints straight to evaluation
-    # results and is trusted blindly, so it must not cross job boundaries.
-    # Nor is anything of brix's: it keeps fetched trees unpacked, and trusts
-    # them and the images it compiles from them once written.
+    # bumps, which for github: inputs is the entire tarball store.
+    #
+    # Off unless asked for, because nothing checks what comes back: Nix takes
+    # the narHash of a tree from fetcher-cache* without reading the tree, runs
+    # git in gitv* with the hooks it finds there, and actions/cache unpacks
+    # wherever the archive says. eval-cache-v* is never cached, nor is
+    # anything of brix's: both are trusted once written, too.
     - name: Restore Nix fetch caches
       if: ${{ inputs.nix == 'system' && inputs.fetch-cache == 'true' }}
       uses: actions/cache@v4
@@ -228,12 +229,17 @@ runs:
         esac
         GITHUB_API="${GITHUB_API%/}"
         api="${GITHUB_API}/repos/${ACTION_REPO}"
-        auth=(-H "X-GitHub-Api-Version: 2022-11-28")
         # The job's own token means nothing to another GitHub than the job's,
-        # which would answer 401. A public release needs none.
-        if [ "$GH_TOKEN" != "$JOB_TOKEN" ] || [ "$GITHUB_API" = "${JOB_API%/}" ]; then
-          auth+=(-H "Authorization: Bearer ${GH_TOKEN}")
-        fi
+        # which would answer 401. A public release needs none. The token goes
+        # through a pipe: other users of the machine can read command lines.
+        github_curl() {
+          if [ "$GH_TOKEN" != "$JOB_TOKEN" ] || [ "$GITHUB_API" = "${JOB_API%/}" ]; then
+            curl -H @<(printf 'Authorization: Bearer %s\n' "$GH_TOKEN") \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+          else
+            curl -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+          fi
+        }
         # Resolve the release by tag via the API. We download via the asset's
         # API URL (Accept: application/octet-stream) rather than the
         # github.com/.../releases/download/<tag>/<asset> browser URL, because
@@ -242,8 +248,8 @@ runs:
         # does internally — no `gh` needed, so it works on the bare
         # actions/runner-based trustless AMI.
         rel="${RUNNER_TEMP}/trustless-release.json"
-        code="$(curl -sS -w '%{http_code}' -o "$rel" \
-          "${auth[@]}" -H "Accept: application/vnd.github+json" \
+        code="$(github_curl -sS -w '%{http_code}' -o "$rel" \
+          -H "Accept: application/vnd.github+json" \
           "${api}/releases/tags/${version}")"
         if [ "$code" != "200" ]; then
           echo "ERROR: $GITHUB_API returned HTTP $code fetching release '$version' of '$ACTION_REPO'." >&2
@@ -278,8 +284,8 @@ runs:
           # A copy from an earlier use in this job may still be running, and
           # can't be written over then.
           rm -f "$dest"
-          curl -fsSL -o "$dest" \
-            "${auth[@]}" -H "Accept: application/octet-stream" \
+          github_curl -fsSL -o "$dest" \
+            -H "Accept: application/octet-stream" \
             "$asset_url"
           if ! echo "$digest  $dest" | sha256sum --check --status; then
             echo "ERROR: '$asset' of release '$version' does not have the digest in the action's SHA256SUMS; not using it." >&2
