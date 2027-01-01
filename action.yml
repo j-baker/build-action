@@ -525,9 +525,10 @@ runs:
       # A build uploads only the sources its derivations refer to, so most
       # inputs never reach the cache by themselves. Nix looks for a locked input
       # in the substituters before it fetches it. `prefetch-inputs` puts the
-      # inputs in the store, which `trustless run` makes the remote one, and
-      # does not fetch those it already has. `nix flake archive` would upload
+      # inputs in the store, which `trustless run` makes the remote one, but only
+      # fetches them if `lazy-trees` is on, as Determinate Nix's installer sets
+      # it: hence the option. `nix flake archive` would upload
       # the flake's own source as well, a new copy for every commit. Last, so
       # that a failure here does not keep the versions above from being
       # published.
-      run: trustless run nix flake prefetch-inputs --no-write-lock-file
+      run: trustless run nix flake prefetch-inputs --no-write-lock-file --option lazy-trees false
