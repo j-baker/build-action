@@ -298,14 +298,15 @@ runs:
           download "brix-$arch-linux" "$libexec/brix"
           # The Nix an earlier step installed, if any, runs the commands brix
           # doesn't implement. Look past our own wrapper, which is already on
-          # PATH when the action is used twice in a job.
+          # PATH when the action is used twice in a job. Not `< <(type ...)`:
+          # that needs /dev/fd, which not every runner has.
           real_nix=""
           while IFS= read -r candidate; do
             if [ "$candidate" != "$nixdir/nix" ]; then
               real_nix="$candidate"
               break
             fi
-          done < <(type -aP nix)
+          done <<< "$(type -aP nix || true)"
           {
             echo '#!/bin/sh'
             if [ -n "$real_nix" ]; then
